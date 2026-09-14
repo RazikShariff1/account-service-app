@@ -322,7 +322,7 @@ RETURNING id`
 
 	notify.ToMasjid(c, req.MId, "new_individual_added", map[string]any{
 		"Type":       resp.Profession.Name,
-		"Profession": resp.Profession.ProfessionType.Name,
+		"Profession": fmt.Sprintf("%s(%s)", resp.Name, resp.Profession.ProfessionType.Name),
 		"Author":     authorName(c, claims.AId),
 	})
 
