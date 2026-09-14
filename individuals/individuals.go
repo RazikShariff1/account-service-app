@@ -1,6 +1,7 @@
 package individuals
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gofr.dev/pkg/gofr"
-	gofrSQL "gofr.dev/pkg/gofr/datasource/sql"
 	gofrHTTP "gofr.dev/pkg/gofr/http"
 
 	"main/accounts"
@@ -20,6 +21,11 @@ import (
 	"main/notify"
 	"main/secondarydb"
 )
+
+// notifyTimeout bounds the background push notification a Create sends
+// after responding, so a hung communication-svc leaks at most one timer
+// instead of a goroutine that never returns.
+const notifyTimeout = 10 * time.Second
 
 type ErrUnauthorized struct{}
 
@@ -200,7 +206,7 @@ func scanIndividual(row rowScanner) (*IndividualResponse, error) {
 	return &resp, nil
 }
 
-func getIndividualByID(c *gofr.Context, id string, mID int) (*IndividualResponse, error) {
+func scanIndividualByID(c *gofr.Context, id string, mID int) (*IndividualResponse, error) {
 	row := secondarydb.DB.QueryRowContext(c, selectIndividualQuery+" AND i.m_id = $1 AND i.id = $2", mID, id)
 
 	resp, err := scanIndividual(row)
@@ -212,11 +218,26 @@ func getIndividualByID(c *gofr.Context, id string, mID int) (*IndividualResponse
 		return nil, err
 	}
 
+	return resp, nil
+}
+
+func getIndividualByID(c *gofr.Context, id string, mID int) (*IndividualResponse, error) {
+	resp, err := scanIndividualByID(c, id, mID)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := enrichIndividual(c, resp); err != nil {
 		return nil, err
 	}
 
 	return resp, nil
+}
+
+func applyReferences(resp *IndividualResponse, refs *referenceRefs) {
+	resp.Halqa = refs.Halqa
+	resp.Masjid = refs.Masjid
+	resp.Road = refs.Road
 }
 
 var fkColumns = []string{"profession_type_id"}
@@ -240,41 +261,17 @@ func mapSQLError(err error) error {
 	}
 }
 
-func validateReferenceIDs(c *gofr.Context, req *IndividualRequest) error {
-	var invalid []string
-
-	err := withPrimaryTx(c.SQL, func(tx *gofrSQL.Tx) error {
-		checks := []struct {
-			field string
-			fetch func() error
-		}{
-			{"h_id", func() error { _, err := fetchHalqa(c, tx, req.HId); return err }},
-			{"m_id", func() error { _, err := fetchMasjid(c, tx, req.MId); return err }},
-			{"r_id", func() error { _, err := fetchRoad(c, tx, req.RId); return err }},
-		}
-
-		for _, chk := range checks {
-			if err := chk.fetch(); err != nil {
-				if errors.Is(err, errReferenceNotFound) {
-					invalid = append(invalid, chk.field)
-					continue
-				}
-
-				return err
-			}
-		}
-
-		return nil
-	})
+func validateReferenceIDs(c *gofr.Context, req *IndividualRequest) (*referenceRefs, error) {
+	refs, missing, err := resolveReferences(c, req.HId, req.MId, req.RId)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if len(invalid) > 0 {
-		return gofrHTTP.ErrorInvalidParam{Params: invalid}
+	if len(missing) > 0 {
+		return nil, gofrHTTP.ErrorInvalidParam{Params: missing}
 	}
 
-	return nil
+	return refs, nil
 }
 
 func Create(c *gofr.Context) (any, error) {
@@ -292,7 +289,8 @@ func Create(c *gofr.Context) (any, error) {
 	req.HId = claims.HId
 	req.MId = claims.MId
 
-	if err := validate(c, &req); err != nil {
+	refs, err := validate(c, &req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -303,7 +301,7 @@ RETURNING id`
 
 	var id int
 
-	err := secondarydb.DB.QueryRowContext(c, insertQuery,
+	err = secondarydb.DB.QueryRowContext(c, insertQuery,
 		req.Name, req.Phone, req.HId, req.MId, req.RId, req.Latitude, req.Longitude, req.AddressDetail, req.Email,
 		req.EmailStatus, req.PhoneStatus, req.ProfessionTypeId, req.ProfessionStatus, req.MetaData, req.Img,
 	).Scan(&id)
@@ -311,27 +309,69 @@ RETURNING id`
 		return nil, mapSQLError(err)
 	}
 
-	resp, err := getIndividualByID(c, strconv.Itoa(id), req.MId)
-	if err != nil {
-		return nil, err
+	// refs was already resolved by validate a moment ago, so apply it
+	// directly instead of going through getIndividualByID and re-resolving
+	// h_id/m_id/r_id against the primary db a second time.
+	//
+	// scanIndividualByID and activity.Record are independent secondarydb
+	// calls keyed off the row just inserted (one reads it back, the other
+	// writes an unrelated audit row) — run them concurrently instead of
+	// paying for both round trips one after another. secondarydb.DB is a
+	// plain database/sql pool (see secondarydb.Init), safe for concurrent
+	// use, unlike the primary db's PgBouncer setup (see resolveReferences).
+	var (
+		resp        *IndividualResponse
+		scanErr     error
+		activityErr error
+		wg          sync.WaitGroup
+	)
+
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+
+		resp, scanErr = scanIndividualByID(c, strconv.Itoa(id), req.MId)
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		_, activityErr = activity.Record(c, id, &claims.AId, "individual_created", nil, nil, "Individual created")
+	}()
+
+	wg.Wait()
+
+	if scanErr != nil {
+		return nil, scanErr
 	}
 
-	if _, err := activity.Record(c, id, &claims.AId, "individual_created", nil, nil, "Individual created"); err != nil {
-		return nil, err
+	if activityErr != nil {
+		return nil, activityErr
 	}
 
-	notify.ToMasjid(c, req.MId, "new_individual_added", map[string]any{
-		"Type":       resp.Profession.Name,
-		"Profession": fmt.Sprintf("%s(%s)", resp.Name, resp.Profession.ProfessionType.Name),
-		"Author":     authorName(c, claims.AId),
-	})
+	applyReferences(resp, refs)
+
+	go notifyIndividualCreated(c, req.MId, claims.AId, resp)
 
 	return resp, nil
 }
 
-// authorName resolves accountID to its account name, for use as a push
-// template's {{.Author}} placeholder. Returns "" if the account can't be
-// found, so a lookup failure never blocks the push it's feeding into.
+func notifyIndividualCreated(c *gofr.Context, mID, accountID int, resp *IndividualResponse) {
+	bg := *c
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Context), notifyTimeout)
+
+	defer cancel()
+
+	bg.Context = ctx
+
+	notify.ToMasjid(&bg, mID, "new_individual_added", map[string]any{
+		"Type":       resp.Profession.Name,
+		"Profession": fmt.Sprintf("%s(%s)", resp.Name, resp.Profession.ProfessionType.Name),
+		"Author":     authorName(&bg, accountID),
+	})
+}
+
 func authorName(c *gofr.Context, accountID int) string {
 	accs, err := accounts.GetByIDs(c.SQL, []int{accountID})
 	if err != nil || len(accs) == 0 {
@@ -341,21 +381,21 @@ func authorName(c *gofr.Context, accountID int) string {
 	return accs[0].Name
 }
 
-func validate(c *gofr.Context, req *IndividualRequest) error {
+func validate(c *gofr.Context, req *IndividualRequest) (*referenceRefs, error) {
 	if req.Name == "" {
-		return gofrHTTP.ErrorMissingParam{Params: []string{"name"}}
+		return nil, gofrHTTP.ErrorMissingParam{Params: []string{"name"}}
 	}
 
 	if len(req.Name) < 3 {
-		return gofrHTTP.ErrorInvalidParam{Params: []string{"name"}}
+		return nil, gofrHTTP.ErrorInvalidParam{Params: []string{"name"}}
 	}
 
 	if req.Phone != nil && (len(*req.Phone) < 1 || len(*req.Phone) > 10) {
-		return gofrHTTP.ErrorInvalidParam{Params: []string{"phone"}}
+		return nil, gofrHTTP.ErrorInvalidParam{Params: []string{"phone"}}
 	}
 
 	if req.Email != nil && *req.Email == "" {
-		return gofrHTTP.ErrorInvalidParam{Params: []string{"email"}}
+		return nil, gofrHTTP.ErrorInvalidParam{Params: []string{"email"}}
 	}
 
 	return validateReferenceIDs(c, req)
@@ -477,10 +517,6 @@ func GetAll(c *gofr.Context) (any, error) {
 		return nil, err
 	}
 
-	// Close the secondarydb cursor before querying the primary db for
-	// enrichment below — keeping it open while issuing unrelated queries
-	// trips a "prepared statement does not exist" error against Neon's
-	// PgBouncer pooler.
 	rows.Close()
 
 	includeHData := c.Param("hdata") == "true"
@@ -602,7 +638,8 @@ func Update(c *gofr.Context) (any, error) {
 	req.HId = claims.HId
 	req.MId = claims.MId
 
-	if err := validate(c, &req); err != nil {
+	refs, err := validate(c, &req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -631,7 +668,14 @@ WHERE id = $16 AND m_id = $17 AND deleted_at IS NULL`
 		return nil, gofrHTTP.ErrorEntityNotFound{Name: "id", Value: id}
 	}
 
-	return getIndividualByID(c, id, claims.MId)
+	resp, err := scanIndividualByID(c, id, claims.MId)
+	if err != nil {
+		return nil, err
+	}
+
+	applyReferences(resp, refs)
+
+	return resp, nil
 }
 
 // Delete soft-deletes an individual by stamping deleted_at.

@@ -1,11 +1,8 @@
 package individuals
 
 import (
-	"context"
 	"database/sql"
-	"errors"
 	"fmt"
-	"strconv"
 
 	"gofr.dev/pkg/gofr"
 	gofrSQL "gofr.dev/pkg/gofr/datasource/sql"
@@ -15,58 +12,45 @@ import (
 	"main/road"
 )
 
-var errReferenceNotFound = errors.New("individuals: reference not found")
-
-func fetchHalqa(ctx context.Context, tx *gofrSQL.Tx, id int) (*Halqa, error) {
-	v, err := h.GetByID(ctx, tx, strconv.Itoa(id))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errReferenceNotFound
-		}
-
-		return nil, err
-	}
-
-	return &Halqa{Id: v.Id, Name: v.Name}, nil
+type referenceRefs struct {
+	Halqa  Halqa
+	Masjid Masjid
+	Road   Road
 }
 
-func fetchMasjid(ctx context.Context, tx *gofrSQL.Tx, id int) (*Masjid, error) {
-	v, err := m.GetByID(ctx, tx, strconv.Itoa(id))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errReferenceNotFound
-		}
+func resolveReferences(c *gofr.Context, hID, mID, rID int) (*referenceRefs, []string, error) {
+	var hName, mName, rName sql.NullString
 
-		return nil, err
+	err := c.SQL.QueryRowContext(c, `
+SELECT (SELECT name FROM h WHERE id = $1), (SELECT name FROM m WHERE id = $2), (SELECT name FROM road WHERE id = $3)`,
+		hID, mID, rID).Scan(&hName, &mName, &rName)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	return &Masjid{Id: v.Id, Name: v.Name}, nil
-}
+	var missing []string
 
-func fetchRoad(ctx context.Context, tx *gofrSQL.Tx, id int) (*Road, error) {
-	v, err := road.GetByID(ctx, tx, strconv.Itoa(id))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, errReferenceNotFound
-		}
-
-		return nil, err
+	if !hName.Valid {
+		missing = append(missing, "h_id")
 	}
 
-	return &Road{Id: v.Id, Name: v.Name}, nil
+	if !mName.Valid {
+		missing = append(missing, "m_id")
+	}
+
+	if !rName.Valid {
+		missing = append(missing, "r_id")
+	}
+
+	refs := &referenceRefs{
+		Halqa:  Halqa{Id: hID, Name: hName.String},
+		Masjid: Masjid{Id: mID, Name: mName.String},
+		Road:   Road{Id: rID, Name: rName.String},
+	}
+
+	return refs, missing, nil
 }
 
-// withPrimaryTx runs fn against a fresh transaction on the primary db,
-// committing on success and rolling back on error.
-//
-// A transaction is required here, not just nice-to-have: Neon's PgBouncer
-// pooler runs in transaction-pooling mode, which can silently reassign the
-// backend server between separate autocommitted statements on the same
-// pooled connection. Several distinct parameterized queries issued back to
-// back outside a transaction intermittently fail with "pq: unnamed prepared
-// statement does not exist" once the backend swaps mid-sequence. Wrapping
-// the whole sequence in one transaction pins a single backend for its
-// duration and avoids this.
 func withPrimaryTx(db querier, fn func(tx *gofrSQL.Tx) error) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -85,34 +69,21 @@ type querier interface {
 	Begin() (*gofrSQL.Tx, error)
 }
 
-// enrichIndividual resolves the h_id/m_id/r_id already scanned onto
-// resp.{Halqa,Masjid,Road}.Id against the primary account-service tables,
-// all within one transaction (see withPrimaryTx).
 func enrichIndividual(c *gofr.Context, resp *IndividualResponse) error {
-	return withPrimaryTx(c.SQL, func(tx *gofrSQL.Tx) error {
-		halqa, err := fetchHalqa(c, tx, resp.Halqa.Id)
-		if err != nil {
-			return err
-		}
+	refs, missing, err := resolveReferences(c, resp.Halqa.Id, resp.Masjid.Id, resp.Road.Id)
+	if err != nil {
+		return err
+	}
 
-		resp.Halqa = *halqa
+	if len(missing) > 0 {
+		return fmt.Errorf("individuals: reference(s) not found: %v", missing)
+	}
 
-		masjid, err := fetchMasjid(c, tx, resp.Masjid.Id)
-		if err != nil {
-			return err
-		}
+	resp.Halqa = refs.Halqa
+	resp.Masjid = refs.Masjid
+	resp.Road = refs.Road
 
-		resp.Masjid = *masjid
-
-		rd, err := fetchRoad(c, tx, resp.Road.Id)
-		if err != nil {
-			return err
-		}
-
-		resp.Road = *rd
-
-		return nil
-	})
+	return nil
 }
 
 func uniqueInts(ids []int) []int {
@@ -132,13 +103,6 @@ func uniqueInts(ids []int) []int {
 	return result
 }
 
-// enrichIndividuals resolves references for a whole list in a handful of
-// batched queries instead of one enrichIndividual call per row: GetAll can
-// return dozens of rows, and per-row enrichment (4+ round trips each)
-// multiplies latency to the primary db by the row count. When includeHData
-// is set, each Masjid is additionally populated with the halqa it belongs
-// to (masjid.h_id/h_name), for callers that need that context without a
-// second request.
 func enrichIndividuals(c *gofr.Context, list []*IndividualResponse, includeHData bool) error {
 	if len(list) == 0 {
 		return nil
