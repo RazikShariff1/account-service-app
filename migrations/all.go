@@ -24,5 +24,6 @@ func All() map[int64]migration.Migrate {
 		1785908825: addRoadPoints(),
 		1785908826: createTableRegion(),
 		1785908827: addRegionName(),
+		1785908828: regionMultiplePerM(),
 	}
 }
