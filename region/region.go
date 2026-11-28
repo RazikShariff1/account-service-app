@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"gofr.dev/pkg/gofr"
@@ -21,6 +22,7 @@ type Point struct {
 
 type Region struct {
 	MId       int     `json:"m_id"`
+	Name      string  `json:"name"`
 	Points    []Point `json:"points"`
 	CreatedAt string  `json:"created_at"`
 	UpdatedAt string  `json:"updated_at"`
@@ -58,8 +60,8 @@ func Get(c *gofr.Context) (any, error) {
 	)
 
 	err := c.SQL.QueryRowContext(c,
-		`SELECT m_id, points, created_at, updated_at FROM region WHERE m_id = $1`, claims.MId).
-		Scan(&v.MId, &raw, &v.CreatedAt, &v.UpdatedAt)
+		`SELECT m_id, name, points, created_at, updated_at FROM region WHERE m_id = $1`, claims.MId).
+		Scan(&v.MId, &v.Name, &raw, &v.CreatedAt, &v.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, gofrHTTP.ErrorEntityNotFound{Name: "m_id", Value: "region"}
@@ -91,6 +93,7 @@ func Upsert(c *gofr.Context) (any, error) {
 	}
 
 	v.MId = claims.MId
+	v.Name = strings.TrimSpace(v.Name)
 	raw, _ := json.Marshal(v.Points)
 	now := time.Now().UTC().Format(time.RFC3339)
 
@@ -98,7 +101,7 @@ func Upsert(c *gofr.Context) (any, error) {
 		`INSERT INTO region (m_id, points, created_at, updated_at) VALUES ($1, $2, $3, $3)
 		 ON CONFLICT (m_id) DO UPDATE SET points = EXCLUDED.points, updated_at = EXCLUDED.updated_at
 		 RETURNING created_at, updated_at`,
-		v.MId, raw, now).Scan(&v.CreatedAt, &v.UpdatedAt)
+		v.MId, v.Name, raw, now).Scan(&v.CreatedAt, &v.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
