@@ -365,11 +365,16 @@ func notifyIndividualCreated(c *gofr.Context, mID, accountID int, resp *Individu
 
 	bg.Context = ctx
 
-	notify.ToMasjid(&bg, mID, "new_individual_added", map[string]any{
+	imageURL := ""
+	if resp.Img != nil {
+		imageURL = notify.PushImageURL(*resp.Img)
+	}
+
+	notify.ToMasjidWithImage(&bg, mID, "new_individual_added", map[string]any{
 		"Type":       resp.Profession.Name,
 		"Profession": fmt.Sprintf("%s(%s)", resp.Name, resp.Profession.ProfessionType.Name),
 		"Author":     authorName(&bg, accountID),
-	})
+	}, imageURL)
 }
 
 func authorName(c *gofr.Context, accountID int) string {

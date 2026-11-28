@@ -6,6 +6,7 @@ package notify
 
 import (
 	"encoding/json"
+	"strings"
 
 	"gofr.dev/pkg/gofr"
 
@@ -16,6 +17,7 @@ type pushRequest struct {
 	MId          int            `json:"m_id"`
 	TemplateName string         `json:"template_name"`
 	TemplateData map[string]any `json:"template_data"`
+	ImageURL     string         `json:"image,omitempty"`
 }
 
 // ToMasjid sends a push notification, via communication-svc, to every
@@ -23,7 +25,14 @@ type pushRequest struct {
 // rather than returned, so a communication-svc outage can never fail the
 // caller's own request.
 func ToMasjid(c *gofr.Context, mID int, templateName string, templateData map[string]any) {
-	body, err := json.Marshal(pushRequest{MId: mID, TemplateName: templateName, TemplateData: templateData})
+	ToMasjidWithImage(c, mID, templateName, templateData, "")
+}
+
+// ToMasjidWithImage is ToMasjid plus an optional image shown in the
+// notification. imageURL must be a publicly reachable https URL; empty
+// means no image. sent as the "image" field, which communication-svc maps to the FCM image.
+func ToMasjidWithImage(c *gofr.Context, mID int, templateName string, templateData map[string]any, imageURL string) {
+	body, err := json.Marshal(pushRequest{MId: mID, TemplateName: templateName, TemplateData: templateData, ImageURL: imageURL})
 	if err != nil {
 		c.Logger.Errorf("notify: failed to marshal push request for template %q: %v", templateName, err)
 		return
@@ -38,4 +47,17 @@ func ToMasjid(c *gofr.Context, mID int, templateName string, templateData map[st
 	}
 
 	defer resp.Body.Close()
+}
+
+// PushImageURL turns a Cloudinary delivery URL into one suited to push
+// notifications (max 1024px wide, auto quality, JPEG so iOS can render it).
+// Non-Cloudinary or empty URLs are returned unchanged.
+func PushImageURL(u string) string {
+	const marker = "res.cloudinary.com/"
+
+	if !strings.Contains(u, marker) || !strings.Contains(u, "/image/upload/") {
+		return u
+	}
+
+	return strings.Replace(u, "/image/upload/", "/image/upload/w_1024,c_limit,q_auto,f_jpg/", 1)
 }

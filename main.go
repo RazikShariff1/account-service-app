@@ -17,6 +17,7 @@ import (
 	"main/road"
 	"main/schools"
 	"main/secondarydb"
+	"main/upload"
 
 	"gofr.dev/pkg/gofr"
 )
@@ -47,6 +48,7 @@ func main() {
 	accounts.RegisterRoutes(app)
 	road.RegisterRoutes(app)
 	region.RegisterRoutes(app)
+	upload.RegisterRoutes(app)
 	schools.RegisterRoutes(app)
 	pgs.RegisterRoutes(app)
 	professions.RegisterRoutes(app)
