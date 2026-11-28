@@ -13,6 +13,7 @@ import (
 	"main/pgs"
 	"main/professions"
 	"main/professiontype"
+	"main/region"
 	"main/road"
 	"main/schools"
 	"main/secondarydb"
@@ -45,6 +46,7 @@ func main() {
 	h.RegisterRoutes(app)
 	accounts.RegisterRoutes(app)
 	road.RegisterRoutes(app)
+	region.RegisterRoutes(app)
 	schools.RegisterRoutes(app)
 	pgs.RegisterRoutes(app)
 	professions.RegisterRoutes(app)

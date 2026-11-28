@@ -21,5 +21,7 @@ func All() map[int64]migration.Migrate {
 		1785908822: addAccountsLastLoggedInAt(),
 		1785908823: addAccountsAdminFlags(),
 		1785908824: dropHMAdminAccountID(),
+		1785908825: addRoadPoints(),
+		1785908826: createTableRegion(),
 	}
 }
