@@ -15,7 +15,7 @@ Resize first (max ~1024px, JPEG/quality ~80). Then multipart `POST` to `upload_u
 `file`, `api_key`, `timestamp`, `folder`, `signature` (use the values exactly as returned; do not add other signed params).
 
 The response contains `secure_url`. Save it as `img` on the individual:
-`POST /individuals` / `PUT /individuals/{id}` with `"img": "<secure_url>"`.
+`POST /individual` / `PUT /individual/{id}` with `"img": "<secure_url>"`.
 
 Signatures are time-limited (~1h): request a fresh one per upload.
 
